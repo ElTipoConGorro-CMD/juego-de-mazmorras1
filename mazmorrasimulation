@@ -1,0 +1,393 @@
+import pygame, random, math, os
+from dataclasses import dataclass, field
+
+# ================= CONFIG =================
+TILE=24; MAP_W,MAP_H=120,60; VIEW_W,VIEW_H=40,25; FOV=8
+START_CREATURES=20; START_FOOD=40
+
+dist=lambda ax,ay,bx,by: math.hypot(ax-bx,ay-by)
+sign=lambda v:(v>0)-(v<0)
+
+# ================= SPRITES =================
+def load_sprites(folder="images2424"):
+    s={}
+    if os.path.exists(folder):
+        for r,_,fs in os.walk(folder):
+            for f in fs:
+                if f.endswith(".png"):
+                    img=pygame.image.load(os.path.join(r,f)).convert_alpha()
+                    s[f[:-4]]=pygame.transform.scale(img,(TILE,TILE))
+    return s
+
+# ================= ECS =================
+class ECS:
+    def __init__(self): self.id=1; self.c={}
+    def create(self): self.id+=1; return self.id-1
+    def add(self,e,c): self.c.setdefault(type(c),{})[e]=c
+    def get(self,t): return self.c.get(t,{})
+    def remove(self,e):
+        for comp in self.c.values(): comp.pop(e,None)
+
+# ================= COMPONENTS =================
+@dataclass
+class Pos: x:int; y:int
+@dataclass
+class Spr: name:str
+@dataclass
+class Face: d:int=1
+@dataclass
+class HP: hp:int; max:int=None
+@dataclass
+class Atk: dmg:int=5; rng:int=1
+@dataclass
+class Needs: hunger:int=field(default_factory=lambda:random.randint(0,30)); energy:float=100
+@dataclass
+class Job: name:str="wander"
+@dataclass
+class Target: eid:int=None
+
+class Food: pass
+class Player: pass
+class Dead: pass
+
+# ================= INTENTS =================
+@dataclass
+class Intent:
+    actor:int
+    type:str
+    data:dict
+
+# ================= MAP =================
+@dataclass
+class Tile: spr:str; walk:bool
+
+def gen_map():
+    m=[]
+    for y in range(MAP_H):
+        row=[]
+        for x in range(MAP_W):
+            border = x==0 or y==0 or x==MAP_W-1 or y==MAP_H-1
+            wall = border or random.random()<0.1
+            row.append(Tile("wall" if wall else "floor", not wall))
+        m.append(row)
+    return m
+
+# ================= WORLD =================
+class World:
+    def __init__(self):
+        self.ecs=ECS()
+        self.map=gen_map()
+        self.explored=set()
+
+    def walk(self,x,y): 
+        return 0<=x<MAP_W and 0<=y<MAP_H and self.map[y][x].walk
+
+# ================= FOV =================
+def line(x0,y0,x1,y1):
+    points=[]
+    dx=abs(x1-x0)
+    dy=-abs(y1-y0)
+    sx=1 if x0<x1 else -1
+    sy=1 if y0<y1 else -1
+    err=dx+dy
+    while True:
+        points.append((x0,y0))
+        if x0==x1 and y0==y1: break
+        e2=2*err
+        if e2>=dy:
+            err+=dy
+            x0+=sx
+        if e2<=dx:
+            err+=dx
+            y0+=sy
+    return points
+
+def compute_fov(w,px,py,radius):
+    visible=set()
+    for y in range(py-radius,py+radius+1):
+        for x in range(px-radius,px+radius+1):
+            if not (0<=x<MAP_W and 0<=y<MAP_H): continue
+            if dist(px,py,x,y)>radius: continue
+            ray=line(px,py,x,y)
+            for rx,ry in ray:
+                visible.add((rx,ry))
+                if not w.map[ry][rx].walk and (rx,ry)!=(px,py):
+                    break
+    return visible
+
+# ================= GAME SYSTEMS =================
+def damage(w,e,a):
+    hp=w.ecs.get(HP)
+    if e in hp:
+        hp[e].hp-=a
+        if hp[e].hp<=0:
+            p=w.ecs.get(Pos).get(e)
+            if p: spawn_food(w,p.x,p.y)
+            w.ecs.add(e,Dead())
+
+def cleanup(w):
+    for e in list(w.ecs.get(Dead)):
+        w.ecs.remove(e)
+
+def needs(w):
+    for e,n in w.ecs.get(Needs).items():
+        n.hunger+=1
+        n.energy-=.05
+        if n.hunger>120 or n.energy<=0:
+            damage(w,e,1)
+
+def eat(w):
+    pos=w.ecs.get(Pos)
+    food=w.ecs.get(Food)
+    for e,n in w.ecs.get(Needs).items():
+        p=pos[e]
+        for f in list(food):
+            if pos[f].x==p.x and pos[f].y==p.y:
+                n.hunger=max(0,n.hunger-40)
+                w.ecs.remove(f)
+                break
+
+# ================= INTENT SYSTEM =================
+def gather_intents(w,player,input_dir):
+    intents=[]
+    pos=w.ecs.get(Pos)
+    food=w.ecs.get(Food)
+    needs_comp=w.ecs.get(Needs)
+
+    # PLAYER
+    if input_dir!=(0,0):
+        intents.append(Intent(player,"move",{"dx":input_dir[0],"dy":input_dir[1]}))
+
+    # AI
+    for e in w.ecs.get(Job):
+        if e==player: continue
+        p=pos[e]
+        n=needs_comp.get(e)
+
+        if n and n.hunger>50 and food:
+            f=min(food,key=lambda f:dist(p.x,p.y,pos[f].x,pos[f].y))
+            dx=sign(pos[f].x-p.x)
+            dy=sign(pos[f].y-p.y)
+            intents.append(Intent(e,"move",{"dx":dx,"dy":dy}))
+        else:
+            dx,dy=random.choice([(0,1),(0,-1),(1,0),(-1,0),(0,0)])
+            intents.append(Intent(e,"move",{"dx":dx,"dy":dy}))
+
+    return intents
+
+def resolve_intents(w,intents):
+    pos=w.ecs.get(Pos)
+    final=[]
+    reserved=set()
+
+    for intent in intents:
+        if intent.type=="move":
+            p=pos[intent.actor]
+            nx=p.x+intent.data["dx"]
+            ny=p.y+intent.data["dy"]
+
+            if not w.walk(nx,ny): continue
+            if (nx,ny) in reserved: continue
+
+            reserved.add((nx,ny))
+            final.append(intent)
+        else:
+            final.append(intent)
+
+    return final
+
+def apply_intents(w,intents):
+    pos=w.ecs.get(Pos)
+    face=w.ecs.get(Face)
+
+    for intent in intents:
+        if intent.type=="move":
+            p=pos[intent.actor]
+            dx=intent.data["dx"]
+            dy=intent.data["dy"]
+            p.x+=dx
+            p.y+=dy
+
+            if intent.actor in face and dx:
+                face[intent.actor].d=1 if dx>0 else -1
+
+    eat(w)
+
+# ================= SPAWN =================
+def spawn_food(w,x=None,y=None):
+    if x is None:
+        for _ in range(50):
+            x,y=random.randint(1,MAP_W-2),random.randint(1,MAP_H-2)
+            if w.walk(x,y): break
+    e=w.ecs.create()
+    for c in (Pos(x,y),Spr("food"),Food()):
+        w.ecs.add(e,c)
+
+def spawn_creature(w,x,y):
+    e=w.ecs.create()
+    for c in (Pos(x,y),Spr("goblin"),Face(random.choice([-1,1])),
+              HP(30),Atk(),Needs(),Job(),Target()):
+        w.ecs.add(e,c)
+
+def spawn_player(w,x,y):
+    e=w.ecs.create()
+    for c in (Pos(x,y),Spr("player"),Player(),Face()):
+        w.ecs.add(e,c)
+    return e
+
+# ================= RENDER =================
+def cam(px,py):
+    return max(0,min(px-VIEW_W//2,MAP_W-VIEW_W)),max(0,min(py-VIEW_H//2,MAP_H-VIEW_H))
+
+def render(scr,w,player,spr):
+    pos=w.ecs.get(Pos); sp=w.ecs.get(Spr); face=w.ecs.get(Face)
+    px,py=pos[player].x,pos[player].y
+    cx,cy=cam(px,py)
+
+    vis=compute_fov(w,px,py,FOV)
+    w.explored |= vis
+
+    fog = pygame.Surface((TILE, TILE))
+    fog.fill((0,0,0))
+
+    for sy in range(VIEW_H):
+        for sx in range(VIEW_W):
+            mx,my = cx+sx, cy+sy
+            t=w.map[my][mx]
+            scr.blit(spr[t.spr],(sx*TILE,sy*TILE))
+
+            if (mx,my) not in vis:
+                fog.set_alpha(170 if (mx,my) in w.explored else 255)
+                scr.blit(fog,(sx*TILE,sy*TILE))
+
+    for e,p in pos.items():
+        if (p.x,p.y) in vis and e in sp:
+            img=spr[sp[e].name]
+            if e in face and face[e].d==1:
+                img=pygame.transform.flip(img,True,False)
+            scr.blit(img,((p.x-cx)*TILE,(p.y-cy)*TILE))
+
+# ================= MAIN =================
+def main():
+    pygame.init()
+    screen = pygame.display.set_mode((VIEW_W*TILE, VIEW_H*TILE))
+    clock = pygame.time.Clock()
+
+    spr = load_sprites()
+    w = World()
+
+    for _ in range(START_CREATURES):
+        x, y = random.randint(2, MAP_W-3), random.randint(2, MAP_H-3)
+        if w.walk(x, y):
+            spawn_creature(w, x, y)
+
+    for _ in range(START_FOOD):
+        spawn_food(w)
+
+    player = spawn_player(w, MAP_W//2, MAP_H//2)
+
+    # ================= SISTEMA DE TURNOS =================
+    TURN_DURATION = 1000
+    turn_timer = 0
+    stored_input = (0, 0)
+
+    turn_count = 0
+    day_count = 1
+    TURNS_PER_DAY = 60
+
+    # -------- FASES DEL DÍA --------
+    DAWN = 0
+    DAY = 1
+    DUSK = 2
+    NIGHT = 3
+
+    PHASE_NAMES = {
+        DAWN: "Amanecer",
+        DAY: "Día",
+        DUSK: "Atardecer",
+        NIGHT: "Noche"
+    }
+
+    font = pygame.font.SysFont("consolas", 18)
+
+    run = True
+    while run:
+        dt = clock.tick(60)
+        turn_timer += dt
+
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                run = False
+
+            if e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_ESCAPE:
+                    run = False
+                if e.key == pygame.K_UP:
+                    stored_input = (0, -1)
+                if e.key == pygame.K_DOWN:
+                    stored_input = (0, 1)
+                if e.key == pygame.K_LEFT:
+                    stored_input = (-1, 0)
+                if e.key == pygame.K_RIGHT:
+                    stored_input = (1, 0)
+
+        # ================= TURNO REAL =================
+        if turn_timer >= TURN_DURATION:
+            turn_timer = 0
+            turn_count += 1
+
+            # Sistema de días
+            if turn_count % TURNS_PER_DAY == 0:
+                day_count += 1
+
+            # Evento automático cada 20 turnos
+            if turn_count % 20 == 0:
+                spawn_food(w)
+
+            needs(w)
+
+            intents = gather_intents(w, player, stored_input)
+            intents = resolve_intents(w, intents)
+            apply_intents(w, intents)
+
+            cleanup(w)
+
+            stored_input = (0, 0)
+
+        # ================= CALCULAR FASE =================
+        phase_length = TURNS_PER_DAY // 4
+        current_phase = (turn_count % TURNS_PER_DAY) // phase_length
+
+        # ================= RENDER =================
+        screen.fill((0,0,0))
+        render(screen, w, player, spr)
+
+        # -------- OVERLAY DE ILUMINACIÓN --------
+        overlay = pygame.Surface((VIEW_W*TILE, VIEW_H*TILE), pygame.SRCALPHA)
+
+        if current_phase == DAWN:
+            overlay.fill((255, 150, 80, 60))
+        elif current_phase == DAY:
+            overlay.fill((0, 0, 0, 0))
+        elif current_phase == DUSK:
+            overlay.fill((255, 100, 50, 90))
+        elif current_phase == NIGHT:
+            overlay.fill((0, 0, 40, 160))
+
+        screen.blit(overlay, (0, 0))
+
+        # -------- UI TEXTO --------
+        turn_text = font.render(f"Turno: {turn_count}", True, (255,255,255))
+        day_text = font.render(f"Día: {day_count}", True, (255,255,0))
+        phase_text = font.render(f"Fase: {PHASE_NAMES[current_phase]}", True, (200,200,255))
+
+        screen.blit(turn_text, (10, 10))
+        screen.blit(day_text, (10, 30))
+        screen.blit(phase_text, (10, 50))
+
+        pygame.display.flip()
+
+    pygame.quit()
+
+if __name__ == "__main__":
+    main()
